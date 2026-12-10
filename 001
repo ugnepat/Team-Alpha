@@ -1,0 +1,233 @@
+# Marketing Assistant: login & company onboarding
+
+The first part of the marketing assistant for young companies: sign up / log in, then a
+three-step onboarding (industry → existing business info → company profile), a
+confirmation screen, and a "Coming next" dashboard placeholder.
+
+Everything lives in one self-contained module, [`src/onboarding/`](src/onboarding/), with
+its own routes, styles, strings and backend adapter, so it can be moved into the company
+website later (see [EMBEDDING.md](EMBEDDING.md)).
+
+- **Stack:** React 19, React Router, TypeScript, Vite, Supabase (auth, Postgres, storage)
+- **No keys yet?** It runs in a local **demo mode** (data stays in your browser), so you can
+  click through the whole flow before setting up Supabase.
+
+---
+
+## Quick start (demo mode, about 1 minute)
+
+Requires Node.js 22.12 or newer.
+
+```bash
+npm install
+npm run dev
+```
+
+Open http://localhost:5173. With no Supabase keys, the app uses the local demo backend and
+shows a **Demo mode** badge. Accounts, profiles and images are stored in this browser
+(IndexedDB) only. In demo mode, "Forgot password" shows the reset link on screen instead of
+emailing it.
+
+---
+
+## Set up Supabase (real accounts and data)
+
+1. **Create a project** at [supabase.com](https://supabase.com) (the free tier is fine).
+2. **Create the tables, security rules and storage bucket.** In the dashboard, open
+   **SQL Editor → New query**, paste the contents of [`supabase/schema.sql`](supabase/schema.sql),
+   and click **Run**. The script is safe to re-run.
+3. **Configure Auth** (Authentication → Sign In / Providers → Email, and Authentication → URL
+   Configuration):
+   - **Minimum password length:** set to `8` to match the app's rule (8+ characters, a
+     letter and a number).
+   - **Confirm email:** on or off, both are supported.
+     - *On* (recommended for production): after sign-up the founder sees "Check your inbox",
+       and the link signs them in and lands them on step 1.
+     - *Off* (fastest for local testing): sign-up goes straight to step 1.
+   - **Site URL:** `http://localhost:5173` for local development (your real domain later).
+   - **Redirect URLs:** add `http://localhost:5173/**` (and later your production URL with
+     `/**`). Confirmation and password-reset links only work for allowed URLs.
+4. **Add your keys.** Copy `.env.example` to `.env.local` and fill in the values from
+   **Project Settings → API**:
+
+   ```bash
+   cp .env.example .env.local
+   ```
+
+5. **Restart** `npm run dev`. The Demo mode badge disappears once the app is talking to
+   Supabase.
+
+### Environment variables
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `VITE_SUPABASE_URL` | Yes | Project URL, e.g. `https://abcd1234.supabase.co` |
+| `VITE_SUPABASE_PUBLISHABLE_KEY` | Yes | Publishable key (`sb_publishable_…`). `VITE_SUPABASE_ANON_KEY` (the legacy anon key) also works. |
+| `VITE_SUPABASE_BUCKET` | No | Storage bucket for images. Defaults to `company-assets`, which the schema creates. |
+| `VITE_BACKEND` | No | Set to `local` to force demo mode even when keys are present. |
+
+Keys are read from the environment only and are never hard-coded. Never put the
+`service_role` / secret key in these variables: anything prefixed `VITE_` is bundled into the
+browser. The publishable key is safe to expose because row-level security (in
+`schema.sql`) limits each founder to their own data.
+
+A production build (`npm run build`) without Supabase keys shows a configuration error
+instead of silently falling back to demo mode.
+
+---
+
+## Scripts
+
+| Command | What it does |
+| --- | --- |
+| `npm run dev` | Start the dev server at http://localhost:5173 |
+| `npm run build` | Type-check and build to `dist/` |
+| `npm run preview` | Serve the production build locally |
+| `npm test` | Unit tests for validation, URL/Instagram normalisation and file rules |
+| `npm run typecheck` | TypeScript only |
+
+When deploying `dist/` as a single-page app, configure the host to serve `index.html` for
+every route (e.g. `/onboarding/profile`).
+
+---
+
+## How it works
+
+### Flow and routes
+
+| Route | Screen |
+| --- | --- |
+| `/login` | Sign up / Log in toggle (`?mode=signup` or `?mode=login`) |
+| `/forgot-password`, `/reset-password` | Request a reset email; set a new password from the link |
+| `/onboarding/industry` | Step 1: industry cards (multi-select, "Other" asks for free text) |
+| `/onboarding/business-info` | Step 2: website, Instagram, logo (all optional, "Skip for now") |
+| `/onboarding/profile` | Step 3: name, profile picture, description, biggest problem, live preview |
+| `/onboarding/done` | Confirmation, with a Continue button |
+| `/dashboard` | "Coming next" placeholder |
+
+### Saving and resuming
+
+- Each **Next** saves that step to the `companies` row and advances `onboarding_step`
+  (1–3 = the step to resume at, 4 = finished). Progress never moves backwards, both in the
+  app and via a database trigger.
+- After logging in, or opening `/`, founders land on the step they reached, or the dashboard
+  once finished. Typing a later step's URL redirects back. Earlier steps stay open, so
+  **Back** works.
+- **Unsaved typing** on the current step is kept in `localStorage`, so a refresh mid-step
+  loses nothing. It's cleared when the step saves, and on **Log out** (in case the computer
+  is shared).
+- New users always start at step 1. A browser that has logged in before opens on **Log in**
+  rather than **Sign up**.
+
+### Validation
+
+- Each step validates before saving. Errors appear next to the field when you leave it or
+  press Next, and focus moves to the first problem.
+- **Website:** optional. `https://` is added if missing, and the field shows the normalised
+  address when you leave it.
+- **Instagram:** optional. Accepts `@name`, `name` or a profile URL and stores the bare
+  lowercase username (`name`). Post links are rejected with a specific message.
+- **Images:** PNG, JPG or SVG, at most 5 MB, checked by type *and* by actually decoding the
+  image, so renamed files are caught. Rejected files keep the previous image and explain why
+  (e.g. "GIF files aren't supported…", "This file is 6.3 MB…"). The bucket enforces the same
+  limits server-side.
+- **Length limits** (name 80, description 500, problem 300) count characters the way Postgres
+  does, so an emoji is one. Over-limit text isn't cut off silently: the counter turns red and
+  Next is blocked. The database has matching `CHECK` constraints.
+
+### Images
+
+Images upload to Supabase Storage when you press Next (no orphaned files if you abandon the
+step). Only the public URL is saved, in `logo_url` / `profile_picture_url`. Files go under
+`<user id>/`, and storage policies only allow writes to your own folder. The profile picture
+defaults to the logo from step 2.
+
+### Data model
+
+- **users** (`public.users`): `id`, `email`, `created_at`. Mirrored from Supabase Auth by a
+  trigger. Passwords are handled by Supabase Auth and never touch this table.
+- **companies:** `id`, `user_id`, `industries` (text array), `other_industry`, `website_url`,
+  `instagram_handle`, `logo_url`, `name`, `profile_picture_url`, `description`,
+  `biggest_problem`, `onboarding_step`, `created_at`, `updated_at`.
+
+---
+
+## Customising
+
+### Accent colour (one line)
+
+In [`src/onboarding/styles/tokens.css`](src/onboarding/styles/tokens.css):
+
+```css
+.ob-root {
+  --ob-accent: #5b47e0; /* change this */
+}
+```
+
+All tints, hovers and focus rings derive from it. Choose a colour with at least 4.5:1
+contrast against white. The default is 6.1:1, and every neutral text colour meets WCAG AA.
+
+### Text and translations
+
+All user-facing text is in [`src/onboarding/strings.ts`](src/onboarding/strings.ts). To add
+Lithuanian:
+
+1. Add `const lt: Strings = { … }` in that file, with the same keys as `en` (TypeScript
+   flags any missing key).
+2. Add `'lt'` to the `Locale` type and to `dictionaries`.
+3. Render `<OnboardingModule locale="lt" … />`.
+
+Strings that depend on a number are functions, so each language can handle its own plural
+forms (Lithuanian has three).
+
+### Product name
+
+Change `appName` in `strings.ts`. The logo mark is a placeholder in
+`src/onboarding/components/Chrome.tsx` (`Brand`).
+
+---
+
+## Accessibility and polish
+
+- Every field has a visible label, errors are linked with `aria-describedby` and announced in
+  a live region, and invalid fields get `aria-invalid`.
+- Fully keyboard-operable: industry cards are real checkboxes (Space toggles), the logo picker
+  is a real file input (Enter opens it), and the password reveal is a toggle button. Focus
+  rings are visible, and after each step focus moves to the new heading so screen readers
+  announce it.
+- Mobile-first: inputs use 16px text (no iOS zoom on focus), Back/Next stick to the bottom
+  with safe-area padding, and the main buttons are 44–50px tall (small secondary buttons are
+  34px, above the WCAG 2.2 minimum of 24px).
+- Motion is short and purposeful: steps slide in from the direction you're moving, and the
+  progress bar fills. `prefers-reduced-motion` swaps movement for fades. Hover effects only
+  apply to real pointers, not touch.
+
+## Project structure
+
+```
+src/
+├── main.tsx               Host app: router + backend from env (the only Vite-specific part)
+├── app/backend.ts         Reads env vars, picks Supabase or demo backend
+└── onboarding/            ← the portable module
+    ├── index.ts           Public API (import only from here)
+    ├── OnboardingModule.tsx  Routes
+    ├── mount.tsx          mountOnboarding() for non-React sites
+    ├── strings.ts         All user-facing text
+    ├── config.ts          Limits, industries, image rules
+    ├── backend/           OnboardingBackend interface + Supabase and local demo adapters
+    ├── state/             Context (session, company), paths, drafts
+    ├── screens/           Auth, steps 1–3, done, dashboard
+    ├── components/        Fields, buttons, image upload, preview card, step shell
+    ├── lib/               Validation, normalisation, file checks (+ unit tests)
+    └── styles/            tokens.css (accent colour) + onboarding.css (scoped, ob- prefix)
+supabase/schema.sql        Tables, RLS policies, triggers, storage bucket
+```
+
+## Known limits
+
+- Replacing or removing an image doesn't delete the old file from storage yet.
+- SVG uploads are displayed with `<img>`, which never runs scripts inside them. If you ever
+  link to raw SVG files directly, consider serving them from a separate domain or converting
+  them to PNG on upload.
+- The JavaScript bundle is about 160 KB gzipped, mostly `supabase-js`. It can be lazy-loaded
+  later if the login page needs to be lighter.
